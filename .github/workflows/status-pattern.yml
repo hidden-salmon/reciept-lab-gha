@@ -1,0 +1,28 @@
+# E003 (CEO status pattern): the job ALWAYS ends green; the verdict is the commit status `check/result`
+# (pending -> success|failure). Verdict comes from lab/status/verdict.txt (success|failure).
+name: status-pattern
+on:
+  pull_request:
+    paths: ['lab/status/**']
+  workflow_dispatch:
+permissions:
+  contents: read
+jobs:
+  settle:
+    runs-on: ${{ vars.SLIM_RUNNER || 'ubuntu-latest' }}
+    permissions:
+      contents: read
+      statuses: write
+    env:
+      GH_TOKEN: ${{ github.token }}
+      SHA: ${{ github.event.pull_request.head.sha || github.sha }}
+      URL: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}
+    steps:
+      - uses: actions/checkout@v4
+      - run: |
+          post() { gh api -X POST "repos/$GITHUB_REPOSITORY/statuses/$SHA" -f state="$1" -f context=check/result -f description="$2" -f target_url="$URL" -q '[.state,.context,.creator.login]|@tsv'; }
+          post pending "settle running"
+          sleep 25                       # window in which `pending` must block the merge
+          v=$(cat lab/status/verdict.txt 2>/dev/null || echo success)
+          post "$v" "verdict $v"
+          echo "job ends green regardless of verdict=$v"
