@@ -1,0 +1,14 @@
+# Item 2: path-filtered / [skip ci] workflows. The run exists only when lab/paths/src/** changes
+# (PR diff) and the head commit message has no skip marker.
+name: paths
+on:
+  pull_request:
+    paths: ['lab/paths/src/**']
+  workflow_dispatch:
+permissions:
+  contents: read
+jobs:
+  build:
+    runs-on: ${{ vars.SLIM_RUNNER || 'ubuntu-latest' }}
+    steps:
+      - run: echo "paths workflow ran for $GITHUB_SHA"

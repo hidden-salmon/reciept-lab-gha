@@ -1,0 +1,46 @@
+# Item 4: matrix jobs under skip / dynamic matrix from gate output.
+# dispatch inputs: run (true|false), matrix (JSON strategy.matrix), failos (leg os to fail), failfast.
+name: matrix
+on:
+  workflow_dispatch:
+    inputs:
+      run:      { description: 'gate says run (true|false)', default: 'true' }
+      matrix:   { description: 'JSON matrix from gate',     default: '{"os":["ubuntu-latest","ubuntu-22.04"]}' }
+      failos:   { description: 'matrix.os leg to fail ("" none)', default: '' }
+      failfast: { description: 'strategy.fail-fast (true|false)', default: 'true' }
+permissions:
+  contents: read
+jobs:
+  gate:
+    runs-on: ${{ vars.SLIM_RUNNER || 'ubuntu-latest' }}
+    outputs:
+      run: ${{ steps.o.outputs.run }}
+      matrix: ${{ steps.o.outputs.matrix }}
+    steps:
+      - id: o
+        env:
+          RUN: ${{ inputs.run }}
+          MATRIX: ${{ inputs.matrix }}
+        run: |
+          echo "run=$RUN" >> "$GITHUB_OUTPUT"
+          echo "matrix=$MATRIX" >> "$GITHUB_OUTPUT"
+  m:
+    needs: gate
+    if: needs.gate.outputs.run == 'true'
+    strategy:
+      fail-fast: ${{ inputs.failfast == 'true' }}
+      matrix: ${{ fromJSON(needs.gate.outputs.matrix) }}
+    runs-on: ${{ vars.SLIM_RUNNER || 'ubuntu-latest' }}
+    steps:
+      - run: |
+          echo "leg os=${{ matrix.os }}"
+          if [ -n "${{ inputs.failos }}" ] && [ "${{ matrix.os }}" = "${{ inputs.failos }}" ]; then echo injected failure; exit 1; fi
+          sleep 20
+  m-ok:
+    needs: [gate, m]
+    if: always()
+    runs-on: ${{ vars.SLIM_RUNNER || 'ubuntu-latest' }}
+    steps:
+      - env:
+          NEEDS: ${{ toJSON(needs) }}
+        run: echo "$NEEDS"

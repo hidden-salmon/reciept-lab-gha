@@ -1,0 +1,104 @@
+# Item 7: git notes in actions/checkout and pushing notes from a job.
+# Pre-seed refs/notes/ci-receipts with a note on the PR head commit BEFORE opening the PR
+# (or pass `sha` on dispatch). Trigger: PR touching lab/notes/** or workflow_dispatch(sha).
+name: notes
+on:
+  pull_request:
+    paths: ['lab/notes/**']
+  workflow_dispatch:
+    inputs:
+      sha: { description: 'commit carrying the seeded note', required: false, default: '' }
+permissions:
+  contents: read
+env:
+  TARGET: ${{ inputs.sha || github.event.pull_request.head.sha || github.sha }}
+jobs:
+  probe:                              # checkout depth matrix, contents: read
+    strategy:
+      fail-fast: false
+      matrix:
+        depth: [1, 2, 0]
+    runs-on: ${{ vars.SLIM_RUNNER || 'ubuntu-latest' }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: ${{ matrix.depth }}
+      - run: |
+          echo "depth=${{ matrix.depth }} GITHUB_SHA(run)=$GITHUB_SHA TARGET=$TARGET event=${{ github.event_name }}"
+          git --version
+          echo "--- refs/notes present right after checkout?"; git for-each-ref refs/notes | cat; echo "(end)"
+          echo "--- target object present?"; git cat-file -t "$TARGET" || echo "TARGET OBJECT MISSING"
+          echo "--- note before fetch:"; git notes --ref=ci-receipts show "$TARGET" || echo "no note (before fetch)"
+          echo "--- fetch notes:"; git fetch origin 'refs/notes/*:refs/notes/*' && echo fetched || echo "FETCH FAILED"
+          echo "--- note after fetch:"; git notes --ref=ci-receipts show "$TARGET" || echo "no note (after fetch)"
+          echo "--- note on run sha:"; git notes --ref=ci-receipts show "$GITHUB_SHA" || echo "no note on run sha"
+          git log --oneline -3 | cat
+  probe-nopersist:                    # persist-credentials: false -> can the gate still fetch?
+    runs-on: ${{ vars.SLIM_RUNNER || 'ubuntu-latest' }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - run: |
+          git fetch origin 'refs/notes/*:refs/notes/*' && echo fetched || echo "FETCH FAILED (no credentials persisted)"
+  push-readonly:                      # contents: read -> push must be refused
+    runs-on: ${{ vars.SLIM_RUNNER || 'ubuntu-latest' }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 2
+      - run: |
+          git config user.name gate; git config user.email gate@invalid
+          git notes --ref=ci-receipts add -f -m "readonly attempt" "$TARGET"
+          set +e
+          git push origin refs/notes/ci-receipts > /tmp/push.out 2>&1; rc=$?
+          tail -5 /tmp/push.out; echo "push exit: $rc"
+  push-write:                         # contents: write -> push notes
+    needs: probe
+    runs-on: ${{ vars.SLIM_RUNNER || 'ubuntu-latest' }}
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 2
+      - run: |
+          git config user.name gate; git config user.email gate@invalid
+          git fetch origin 'refs/notes/*:refs/notes/*'
+          git notes --ref=ci-receipts append -m "pushed from job $GITHUB_JOB run=$GITHUB_RUN_ID" "$TARGET"
+          set +e
+          git push origin refs/notes/ci-receipts > /tmp/push.out 2>&1; rc=$?
+          tail -5 /tmp/push.out; echo "push exit: $rc"
+          set -e
+          git ls-remote origin 'refs/notes/*'
+  race:                               # 3 writers, same notes ref, retry loop
+    needs: push-write
+    strategy:
+      fail-fast: false
+      matrix:
+        leg: [a, b, c]
+    runs-on: ${{ vars.SLIM_RUNNER || 'ubuntu-latest' }}
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 2
+      - run: |
+          git config user.name gate; git config user.email gate@invalid
+          for i in 1 2 3 4 5 6 7 8; do
+            git fetch origin '+refs/notes/*:refs/notes/*'
+            git notes --ref=ci-receipts append -m "race leg ${{ matrix.leg }} attempt $i" "$TARGET"
+            if git push origin refs/notes/ci-receipts 2>/tmp/push.err; then echo "leg ${{ matrix.leg }} pushed on attempt $i"; break; fi
+            echo "leg ${{ matrix.leg }} attempt $i rejected: $(tail -1 /tmp/push.err)"
+          done
+  verify:
+    needs: race
+    runs-on: ${{ vars.SLIM_RUNNER || 'ubuntu-latest' }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 2
+      - run: |
+          git fetch origin 'refs/notes/*:refs/notes/*'
+          git notes --ref=ci-receipts show "$TARGET"

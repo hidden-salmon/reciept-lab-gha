@@ -1,0 +1,16 @@
+# Callee for reuse.yml (item 4/1: reusable-workflow caller job skipped by if).
+name: reusable-inner
+on:
+  workflow_call:
+  workflow_dispatch:
+permissions:
+  contents: read
+jobs:
+  inner:
+    runs-on: ${{ vars.SLIM_RUNNER || 'ubuntu-latest' }}
+    steps:
+      - run: echo inner
+  inner2:
+    runs-on: ${{ vars.SLIM_RUNNER || 'ubuntu-latest' }}
+    steps:
+      - run: echo inner2

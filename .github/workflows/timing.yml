@@ -1,0 +1,46 @@
+# Item 8: wall-clock and billed time of minimal gate jobs; tool availability on runner images.
+name: timing
+on:
+  workflow_dispatch:
+    inputs:
+      runner:
+        description: runner label (ubuntu-slim | ubuntu-latest)
+        required: true
+        default: ubuntu-slim
+permissions:
+  contents: read
+jobs:
+  bare:                       # floor: one echo, no checkout
+    runs-on: ${{ inputs.runner }}
+    steps:
+      - run: |
+          echo "bare on $RUNNER_NAME image=${ImageOS:-?} $(date +%s.%N)"
+          for t in git jq curl python3 gh sudo; do printf '%s: ' "$t"; command -v "$t" || echo MISSING; done
+          git --version || true
+          nproc; free -m | head -2
+  gate:                       # realistic gate: full-history blobless checkout + notes fetch + outputs
+    runs-on: ${{ inputs.runner }}
+    outputs:
+      unit: ${{ steps.decide.outputs.unit }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+          filter: 'blob:none'
+      - run: |
+          ls -a | head -20
+          git rev-parse --is-inside-work-tree || echo "NOT A GIT REPO (checkout fell back?)"
+          git fetch origin 'refs/notes/*:refs/notes/*' || echo "notes fetch failed or none"
+      - id: decide
+        run: echo "unit=skip" >> "$GITHUB_OUTPUT"
+  next:                       # would-run downstream (gate says skip, so it is skipped)
+    needs: gate
+    if: needs.gate.outputs.unit == 'run'
+    runs-on: ${{ inputs.runner }}
+    steps:
+      - run: echo next
+  after-gate:                 # downstream pickup latency: starts after gate completes
+    needs: gate
+    runs-on: ${{ inputs.runner }}
+    steps:
+      - run: echo "after gate $(date +%s.%N)"

@@ -1,0 +1,74 @@
+# Item 5: a gate posting a commit status / check run named like a job. GITHUB_TOKEN only.
+# Trigger: PR touching lab/post/** or workflow_dispatch.
+name: post-status
+on:
+  pull_request:
+    paths: ['lab/post/**']
+  workflow_dispatch:
+permissions:
+  contents: read
+env:
+  HEAD_SHA: ${{ github.event.pull_request.head.sha || github.sha }}
+  RUN_SHA: ${{ github.sha }}          # on pull_request this is the MERGE commit
+  API: https://api.github.com/repos/${{ github.repository }}
+jobs:
+  unit:                               # real job skipped by if, same name as a status posted below
+    if: ${{ false }}
+    runs-on: ${{ vars.SLIM_RUNNER || 'ubuntu-latest' }}
+    steps:
+      - run: echo never
+  dupe:                               # real job that succeeds; a check run named `dupe` (failure) is posted below
+    needs: post-check
+    runs-on: ${{ vars.SLIM_RUNNER || 'ubuntu-latest' }}
+    steps:
+      - run: echo dupe ok
+  post-status:
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      statuses: write
+    steps:
+      - env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          post() {  # context sha
+            curl -sS -o /tmp/r.json -w "HTTP %{http_code}\n" -X POST -H "Authorization: Bearer $GH_TOKEN" \
+              -H "Accept: application/vnd.github+json" "$API/statuses/$2" \
+              -d "{\"state\":\"success\",\"context\":\"$1\",\"description\":\"skipped: receipt sha256:deadbeef verified\",\"target_url\":\"https://example.invalid/receipt\"}"
+            jq -c '{id,context,state,creator:.creator.login,url}' /tmp/r.json
+          }
+          echo "--- status 'unit' on PR head sha $HEAD_SHA";  post unit "$HEAD_SHA"
+          echo "--- status 'unit-on-run-sha' on github.sha $RUN_SHA"; post unit-on-run-sha "$RUN_SHA"
+  post-check:
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      checks: write
+      actions: read
+    steps:
+      - env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          mk() {  # name sha conclusion
+            curl -sS -o /tmp/r.json -w "HTTP %{http_code}\n" -X POST -H "Authorization: Bearer $GH_TOKEN" \
+              -H "Accept: application/vnd.github+json" "$API/check-runs" \
+              -d "{\"name\":\"$1\",\"head_sha\":\"$2\",\"status\":\"completed\",\"conclusion\":\"$3\",\"output\":{\"title\":\"gate: skipped\",\"summary\":\"receipt verified\"}}"
+            jq -c '{id,name,conclusion,app:.app.slug,app_id:.app.id,check_suite_id:.check_suite.id}' /tmp/r.json
+          }
+          echo "--- workflow run's own check_suite_id:"
+          curl -sS -H "Authorization: Bearer $GH_TOKEN" "$API/actions/runs/$GITHUB_RUN_ID" | jq -c '{check_suite_id,head_sha,event}'
+          echo "--- check run 'unit-cr' on head sha";        mk unit-cr "$HEAD_SHA" success
+          echo "--- check run 'dupe' (failure) on head sha"; mk dupe "$HEAD_SHA" failure
+          echo "--- check run 'ghost-cr' on github.sha";     mk ghost-cr "$RUN_SHA" success
+  no-perm:                            # no statuses/checks permission: expect 403
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+    steps:
+      - env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          curl -sS -o /tmp/s.json -w "status POST: HTTP %{http_code}\n" -X POST -H "Authorization: Bearer $GH_TOKEN" "$API/statuses/$HEAD_SHA" -d '{"state":"success","context":"noperm"}'
+          jq -c '{message}' /tmp/s.json
+          curl -sS -o /tmp/c.json -w "check POST: HTTP %{http_code}\n" -X POST -H "Authorization: Bearer $GH_TOKEN" "$API/check-runs" -d "{\"name\":\"noperm\",\"head_sha\":\"$HEAD_SHA\",\"status\":\"completed\",\"conclusion\":\"success\"}"
+          jq -c '{message}' /tmp/c.json

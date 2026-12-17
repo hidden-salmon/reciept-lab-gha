@@ -1,0 +1,13 @@
+# Item 7: does pushing refs/notes/* trigger `push` workflows? (Job runs only for notes refs.)
+name: push-probe
+on:
+  push:
+  workflow_dispatch:
+permissions:
+  contents: read
+jobs:
+  probe:
+    if: startsWith(github.ref, 'refs/notes/')
+    runs-on: ${{ vars.SLIM_RUNNER || 'ubuntu-latest' }}
+    steps:
+      - run: echo "push event for $GITHUB_REF sha=$GITHUB_SHA"

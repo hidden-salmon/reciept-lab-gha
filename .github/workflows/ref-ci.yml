@@ -1,0 +1,177 @@
+# E003 reference workflow: gate + skippable jobs + aggregator(s).
+# Scenario control: PR touching lab/ref/** (reads lab/ref/decision.env) or workflow_dispatch
+# with `decision` input (";"-separated key=value, overrides the file).
+#   keys: unit|integration|e2e = run|skip ;  fail = comma list of
+#         gate,build,unit,unit-22,integration,e2e-tol,lint  (injects a failure there)
+#         slow  (integration sleeps 120 s so the run can be cancelled)
+# ci-ok is THE reference aggregator. agg-* jobs are deliberately flawed variants kept to
+# measure what each one reports.
+name: ref-ci
+on:
+  pull_request:
+    paths: ['lab/ref/**']
+  workflow_dispatch:
+    inputs:
+      decision:
+        description: 'key=value;key=value overrides lab/ref/decision.env'
+        required: false
+        default: ''
+permissions:
+  contents: read
+jobs:
+  gate:
+    runs-on: ${{ vars.SLIM_RUNNER || 'ubuntu-latest' }}
+    outputs:
+      unit: ${{ steps.decide.outputs.unit }}
+      integration: ${{ steps.decide.outputs.integration }}
+      e2e: ${{ steps.decide.outputs.e2e }}
+      fail: ${{ steps.decide.outputs.fail }}
+      nonce: ${{ steps.decide.outputs.nonce }}
+    steps:
+      - uses: actions/checkout@v4
+      - id: decide
+        env:
+          INPUT: ${{ inputs.decision }}
+        run: |
+          set -eu
+          if [ -n "$INPUT" ]; then printf '%s\n' "$INPUT" | tr ';' '\n' > /tmp/d.env
+          elif [ -f lab/ref/decision.env ]; then cp lab/ref/decision.env /tmp/d.env
+          else : > /tmp/d.env; fi
+          unit=run; integration=run; e2e=run; fail=""
+          while IFS='=' read -r k v; do
+            case "$k" in
+              unit|integration|e2e)
+                case "$v" in run|skip) printf -v "$k" '%s' "$v";; *) echo "bad value $k=$v"; exit 2;; esac;;
+              fail) fail="$v";;
+              '') ;;
+              *) echo "bad key $k"; exit 2;;
+            esac
+          done < /tmp/d.env
+          nonce="$(date +%s%N)"
+          { echo "unit=$unit"; echo "integration=$integration"; echo "e2e=$e2e"
+            echo "fail=$fail"; echo "nonce=$nonce"; } >> "$GITHUB_OUTPUT"
+          echo "gate decided: unit=$unit integration=$integration e2e=$e2e fail=[$fail] nonce=$nonce attempt=$GITHUB_RUN_ATTEMPT"
+      - if: contains(format(',{0},', steps.decide.outputs.fail), ',gate,')
+        run: echo "injected gate failure"; exit 1
+
+  lint:                       # cheap always-on job, parallel with gate
+    runs-on: ${{ vars.SLIM_RUNNER || 'ubuntu-latest' }}
+    steps:
+      - if: contains(format(',{0},', needs.gate.outputs.fail), ',lint,')
+        run: exit 1
+      - run: echo lint ok
+    needs: gate
+
+  build:
+    needs: gate
+    runs-on: ${{ vars.SLIM_RUNNER || 'ubuntu-latest' }}
+    steps:
+      - if: contains(format(',{0},', needs.gate.outputs.fail), ',build,')
+        run: echo "injected build failure"; exit 1
+      - run: echo build ok
+
+  unit:                       # matrix job, skipped by gate via job-level if
+    needs: [gate, build]
+    if: needs.gate.outputs.unit == 'run'
+    strategy:
+      matrix:
+        os: [ubuntu-latest, ubuntu-22.04]
+    runs-on: ${{ matrix.os }}
+    steps:
+      - if: contains(format(',{0},', needs.gate.outputs.fail), ',unit,') || (contains(format(',{0},', needs.gate.outputs.fail), ',unit-22,') && matrix.os == 'ubuntu-22.04')
+        run: echo "injected unit failure"; exit 1
+      - run: echo "unit on ${{ matrix.os }}"
+
+  integration:
+    needs: [gate, build]
+    if: needs.gate.outputs.integration == 'run'
+    runs-on: ${{ vars.SLIM_RUNNER || 'ubuntu-latest' }}
+    steps:
+      - if: contains(format(',{0},', needs.gate.outputs.fail), ',integration,')
+        run: echo "injected integration failure"; exit 1
+      - if: contains(format(',{0},', needs.gate.outputs.fail), ',slow,')
+        run: sleep 120      # lets us cancel the workflow mid-run
+      - run: echo integration ok
+
+  e2e-naive:                  # PITFALL: plain needs on a possibly skipped job
+    needs: [gate, integration]
+    if: needs.gate.outputs.e2e == 'run'
+    runs-on: ${{ vars.SLIM_RUNNER || 'ubuntu-latest' }}
+    steps:
+      - run: echo e2e-naive ran
+
+  e2e-tol:                    # tolerant of a gate-skipped integration ... and of a failed build upstream (!)
+    needs: [gate, integration]
+    if: ${{ !cancelled() && needs.gate.outputs.e2e == 'run' && contains(fromJSON('["success","skipped"]'), needs.integration.result) }}
+    runs-on: ${{ vars.SLIM_RUNNER || 'ubuntu-latest' }}
+    steps:
+      - if: contains(format(',{0},', needs.gate.outputs.fail), ',e2e-tol,')
+        run: echo "injected e2e failure"; exit 1
+      - run: echo e2e-tol ran
+
+  ci-ok:                      # REFERENCE aggregator: needs EVERY job, cross-checks skips with the gate
+    needs: [gate, lint, build, unit, integration, e2e-tol]
+    if: always()
+    runs-on: ${{ vars.SLIM_RUNNER || 'ubuntu-latest' }}
+    env:
+      NEEDS: ${{ toJSON(needs) }}
+      R_GATE: ${{ needs.gate.result }}
+      R_LINT: ${{ needs.lint.result }}
+      R_BUILD: ${{ needs.build.result }}
+      R_UNIT: ${{ needs.unit.result }}
+      R_INT: ${{ needs.integration.result }}
+      R_E2E: ${{ needs.e2e-tol.result }}
+      G_UNIT: ${{ needs.gate.outputs.unit }}
+      G_INT: ${{ needs.gate.outputs.integration }}
+      G_E2E: ${{ needs.gate.outputs.e2e }}
+      NONCE: ${{ needs.gate.outputs.nonce }}
+    steps:
+      - run: |
+          set -u
+          echo "gate nonce seen here: $NONCE attempt=$GITHUB_RUN_ATTEMPT"
+          echo "$NEEDS"
+          bad=0
+          chk() {  # name result gate-decision
+            case "$2" in
+              success) echo "ok   $1 success";;
+              skipped) if [ "$3" = skip ]; then echo "ok   $1 skipped by gate"; else echo "FAIL $1 skipped but gate did not skip it"; bad=1; fi;;
+              *) echo "FAIL $1 $2"; bad=1;;
+            esac
+          }
+          chk gate "$R_GATE" ""
+          chk lint "$R_LINT" ""
+          chk build "$R_BUILD" ""
+          chk unit "$R_UNIT" "$G_UNIT"
+          chk integration "$R_INT" "$G_INT"
+          chk e2e-tol "$R_E2E" "$G_E2E"
+          exit $bad
+
+  agg-naive:                  # FLAWED: no always()
+    needs: [gate, lint, build, unit, integration, e2e-naive, e2e-tol]
+    runs-on: ${{ vars.SLIM_RUNNER || 'ubuntu-latest' }}
+    steps:
+      - run: echo "agg-naive ran (all needs succeeded)"
+
+  agg-lenient:                # FLAWED: always(), fails only on failure/cancelled, tolerates any skip
+    needs: [gate, lint, build, unit, integration, e2e-naive, e2e-tol]
+    if: always()
+    runs-on: ${{ vars.SLIM_RUNNER || 'ubuntu-latest' }}
+    steps:
+      - env:
+          NEEDS: ${{ toJSON(needs) }}
+        run: |
+          echo "$NEEDS"
+          if echo "$NEEDS" | grep -Eq '"result": "(failure|cancelled)"'; then echo "lenient: red"; exit 1; fi
+          echo "lenient: green"
+
+  agg-partial:                # FLAWED: always() but needs only the leaves, not build/gate
+    needs: [unit, integration, e2e-tol]
+    if: always()
+    runs-on: ${{ vars.SLIM_RUNNER || 'ubuntu-latest' }}
+    steps:
+      - env:
+          NEEDS: ${{ toJSON(needs) }}
+        run: |
+          echo "$NEEDS"
+          if echo "$NEEDS" | grep -Eq '"result": "(failure|cancelled)"'; then echo "partial: red"; exit 1; fi
+          echo "partial: green"

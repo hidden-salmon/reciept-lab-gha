@@ -1,0 +1,28 @@
+# Caller job skipped by gate output: what check-run names/conclusions appear?
+name: reuse
+on:
+  workflow_dispatch:
+    inputs:
+      run: { description: 'gate says run (true|false)', default: 'true' }
+permissions:
+  contents: read
+jobs:
+  gate:
+    runs-on: ${{ vars.SLIM_RUNNER || 'ubuntu-latest' }}
+    outputs:
+      run: ${{ steps.o.outputs.run }}
+    steps:
+      - id: o
+        run: echo "run=${{ inputs.run }}" >> "$GITHUB_OUTPUT"
+  call:
+    needs: gate
+    if: needs.gate.outputs.run == 'true'
+    uses: ./.github/workflows/reusable-inner.yml
+  after:
+    needs: [gate, call]
+    if: always()
+    runs-on: ${{ vars.SLIM_RUNNER || 'ubuntu-latest' }}
+    steps:
+      - env:
+          NEEDS: ${{ toJSON(needs) }}
+        run: echo "$NEEDS"
